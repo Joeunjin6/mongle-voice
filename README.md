@@ -27,14 +27,32 @@
 ```mermaid
 flowchart LR
     A[브라우저 마이크] -->|발화 녹음 · 무음 감지| B[Cloudflare Worker]
-    B -->|음성 전사| C[Workers AI Whisper]
-    C -->|전사와 최근 대화| D[Workers AI GLM-4.7-Flash]
-    D -->|답변 텍스트| B
+    B -->|음성 전사 요청| C[Workers AI Whisper STT]
+    C -->|전사와 최근 대화| D[Workers AI GLM-4.7-Flash LLM]
+    D -->|전사·답변 JSON| B
     B --> E[브라우저 화면]
-    B --> F[기기 한국어 음성 합성]
+    E -->|답변 텍스트| F[기기 한국어 음성 합성 TTS]
 ```
 
 브라우저가 녹음한 음성을 `/api/chat`으로 보내면 Worker가 전사와 답변 생성을 차례로 요청합니다. 답변 음성은 서버에서 생성하지 않고 방문자의 브라우저가 재생합니다. 대화 기록은 탭이 열려 있는 동안 브라우저 메모리에만 유지됩니다. 음성은 전사와 답변을 위해 Cloudflare Workers AI로 전송되며, 이 앱은 별도 데이터베이스에 대화 기록을 저장하지 않습니다.
+
+## 사용한 AI 모델과 음성 기술
+
+몽글은 하나의 음성 대 음성 모델이 통화 전체를 처리하는 방식 대신 **STT → LLM → TTS**를 이어서 사용합니다. 음성 인식과 대화 답변 생성은 Cloudflare Workers AI에서 실행되고, 마지막 음성 읽기는 방문자 기기의 브라우저가 담당합니다.
+
+| 단계 | 사용 기술 | 역할 |
+| --- | --- | --- |
+| STT · 음성 인식 | Cloudflare Workers AI `@cf/openai/whisper-large-v3-turbo` | 한국어 음성을 텍스트로 전사합니다. Worker가 `language: "ko"`, `task: "transcribe"`와 VAD 필터를 지정합니다. |
+| LLM · 대화 생성 | Cloudflare Workers AI `@cf/zai-org/glm-4.7-flash` | 전사된 문장과 직전 대화 기록을 받아 몽글의 한국어 답변을 작성합니다. |
+| TTS · 음성 재생 | 브라우저 `SpeechSynthesis` / `SpeechSynthesisUtterance` | 답변 텍스트를 기기에 등록된 한국어 음성으로 읽습니다. 별도의 Cloudflare TTS 모델은 사용하지 않습니다. |
+
+### 모델별 동작 설정
+
+- **Whisper Large v3 Turbo** — 음성의 `ko` 전사를 요청하고, 말이 없는 구간을 거르는 VAD 옵션을 켭니다.
+- **GLM-4.7-Flash** — 시스템 지침과 최근 대화 최대 12개 메시지, 새 전사 결과를 함께 전달합니다. 한 메시지는 최대 1,200자로 제한합니다. 통화에서 바로 말하기 좋은 1~3문장 답변을 요청하고, 최대 출력은 180 토큰, temperature는 `0.78`로 설정했습니다. 빈 답변이 발생하던 502 문제를 막기 위해 `enable_thinking: false`도 지정합니다.
+- **기기 음성 합성** — `ko-KR` 음성을 우선 선택하고 재생 속도 `1.02`, 음높이 `1.06`을 적용합니다. 실제 음색과 제공 여부는 운영체제와 브라우저에 설치된 음성에 따라 달라집니다.
+
+따라서 방문자가 별도 모델이나 API 키를 설치할 필요가 없습니다. Whisper와 GLM 호출은 배포된 Cloudflare Worker가 처리하고, TTS는 브라우저 기본 기능을 사용합니다.
 
 ## 프로젝트 구성
 
